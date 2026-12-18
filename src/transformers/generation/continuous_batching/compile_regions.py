@@ -19,7 +19,9 @@ traced and compiled once, instead of once per layer. Inside a region, the cache 
 the cache is only read and written by the custom ops of this file. The ops get a reference to the cache that
 torch.compile sees as an opaque object. That way, torch.compile never sees the in-place writes to the cache, which it
 would otherwise turn into copies of the whole cache. For attention layers, a single op updates the cache and computes
-the attention, because with a block table, the flash kernel writes the cache itself.
+the attention, because with a block table, the flash kernel writes the cache itself. MLA layers are the exception: they
+expand their latents between the cache update and the attention, so an op updates their latents and returns all of
+them, the expansion runs in the graph, and the flash attention op only computes the attention.
 
 With other attention implementations, the layers run outside of any region, like without this file.
 """
@@ -69,8 +71,19 @@ class _CacheHandle(nn.Module):
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, kwargs: dict
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Leaves the cache update to the flash attention op, which updates the cache and computes the attention. This
-        only gives the op the reference to the cache, through the kwargs, and returns the new KV states as they are."""
+        only gives the op the reference to the cache, through the kwargs, and returns the new KV states as they are.
+        MLA layers expand their latents before the attention, so their latents are updated right away by an op, which
+        returns all the latents to expand."""
         kwargs["cb_cache_ref"] = self.ref
+        if kwargs["cb_is_mla"]:
+            return torch.ops.transformers.cb_update_latents(
+                self.ref,
+                kwargs["cb_layer_index"],
+                key_states,
+                value_states,
+                kwargs["read_index"],
+                kwargs["write_index"],
+            )
         return key_states, value_states
 
 
@@ -89,7 +102,9 @@ if _REGIONS_SUPPORTED:
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        qv: torch.Tensor | None,
         pad_value: bool,
+        update_cache: bool,
         cu_seq_lens_q: torch.Tensor,
         cu_seq_lens_k: torch.Tensor,
         max_length_q: int,
@@ -107,13 +122,15 @@ if _REGIONS_SUPPORTED:
         """Writes the new KV states of the layer to the cache and computes the attention, with tensors in the flash
         layout [1, num_tokens, num_heads, head_dim]. With a block table, the flash kernel writes the cache itself.
         Otherwise, the cache is written and read with the indices, and the values are padded after the read if
-        needed."""
+        needed. MLA layers, which already updated their latents, only compute the attention (`update_cache=False`)."""
         from ...integrations.flash_attention import _use_top_left_mask
         from ...modeling_flash_attention_utils import _flash_attention_forward
 
         layer_idx = int(layer_index)
         allocator = ref.get().layer_to_allocator[layer_idx]
-        if block_table is not None:
+        if not update_cache:
+            cache_kwargs = {}
+        elif block_table is not None:
             k_cache, v_cache = allocator.get_cache_for_block_table(layer_idx)
             cache_kwargs = {"block_table": block_table, "k_cache": k_cache, "v_cache": v_cache}
         else:
@@ -138,6 +155,7 @@ if _REGIONS_SUPPORTED:
             max_length_k=max_length_k,
             attn_implementation=attn_implementation,
             s_aux=s_aux,
+            qv=qv,
             **cache_kwargs,
         )
         return out.contiguous()
@@ -149,10 +167,48 @@ if _REGIONS_SUPPORTED:
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        qv: torch.Tensor | None,
         pad_value: bool,
         *args: object,
     ) -> torch.Tensor:
         return query.new_empty(*query.shape[:-1], query.shape[-1] if pad_value else value.shape[-1])
+
+    @torch.library.custom_op("transformers::cb_update_latents", mutates_args=())
+    def _update_latents(
+        ref: _CacheRef,
+        layer_index: torch.Tensor,
+        kv_latents: torch.Tensor,
+        rotated_keys: torch.Tensor,
+        read_index: torch.Tensor,
+        write_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Writes the new latents of an MLA layer to the cache, and returns all the latents its attention reads, with
+        the shape [1, 1, num_tokens, latent_dim]. MLA layers have no block table, so the cache is always written and
+        read with the indices."""
+        layer_idx = int(layer_index)
+        allocator = ref.get().layer_to_allocator[layer_idx]
+        new_latents = (kv_latents[0].transpose(0, 1), rotated_keys[0].transpose(0, 1))
+        latents = allocator.update(*new_latents, layer_idx, read_index, write_index)
+        # With nothing to read, the update returns the new latents, but an op cannot return its inputs
+        if read_index.numel() == 0:
+            return kv_latents.clone(), rotated_keys.clone()
+        kv_latents, rotated_keys = (latent.transpose(0, 1)[None].contiguous() for latent in latents)
+        return kv_latents, rotated_keys
+
+    @_update_latents.register_fake
+    def _(
+        ref: _CacheRef,
+        layer_index: torch.Tensor,
+        kv_latents: torch.Tensor,
+        rotated_keys: torch.Tensor,
+        read_index: torch.Tensor,
+        write_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_tokens = read_index.shape[0] or kv_latents.shape[2]
+        return (
+            kv_latents.new_empty(1, 1, num_tokens, kv_latents.shape[-1]),
+            rotated_keys.new_empty(1, 1, num_tokens, rotated_keys.shape[-1]),
+        )
 
     @torch.library.custom_op("transformers::cb_packed_causal_conv1d", mutates_args=())
     def _packed_causal_conv1d(
@@ -273,9 +329,9 @@ def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> No
     """Prepares the decoder layers of `model` to run in compile regions with `cache`, if the model uses flash
     attention. The cache gets a handle, which replaces it inside the regions. Each layer gets two attributes: its layer
     index as a CPU tensor, which the ops read, and `_cb_region`, a tuple with the id of its kind of layer, the index of
-    its cache allocator and its layer type. Two layers are of the same kind if they have the same structure and the
-    same cache allocator. MLA layers, and layers whose submodules do not agree on a layer index, are not prepared, so
-    they run outside of any region."""
+    its cache allocator, its layer type and whether it is an MLA layer. Two layers are of the same kind if they have
+    the same structure and the same cache allocator. Layers whose submodules do not agree on a layer index are not
+    prepared, so they run outside of any region."""
     if not _REGIONS_SUPPORTED or not is_flash_attention_requested(model.config):
         return
     from ...modeling_layers import GradientCheckpointingLayer  # circular import
@@ -289,14 +345,13 @@ def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> No
             continue
         layer_idx = indices.pop()
         allocator = cache.layer_to_allocator.get(layer_idx)
-        # MLA layers expand their latents between the cache update and the attention, but in a region, the update only
-        # returns the new latents. TODO: expand the latents in the flash attention op
-        if allocator is None or isinstance(allocator, MLACacheAllocator):
+        if allocator is None:
             continue
         # On CPU, so that the ops can read it without a device sync. Registered again each time, in case it was moved.
         layer.register_buffer("_cb_layer_index", torch.tensor(layer_idx), persistent=False)
         kind = hash((_structure(layer), allocator.index))
-        setattr(layer, "_cb_region", (kind, allocator.index, allocator.layer_type))
+        is_mla = isinstance(allocator, MLACacheAllocator)
+        setattr(layer, "_cb_region", (kind, allocator.index, allocator.layer_type, is_mla))
 
 
 def _layer_body(layer: nn.Module, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -326,10 +381,11 @@ def _use_cb_region(layer: nn.Module, args: tuple, kwargs: dict) -> bool:
 def _run_in_cb_region(layer: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> torch.Tensor:
     """Runs a decoder layer in its compile region. Before entering, this picks the read and write indices, the block
     table and the KV lengths of the layer's cache allocator, and replaces the cache by its handle."""
-    _, allocator_index, layer_type = layer._cb_region
+    _, allocator_index, layer_type, is_mla = layer._cb_region
     kwargs = kwargs | {
         "cache": kwargs["cache"]._handle,
         "cb_layer_index": layer._cb_layer_index,
+        "cb_is_mla": is_mla,
         "read_index": kwargs["read_index"][allocator_index],
         "write_index": kwargs["write_index"][allocator_index],
     }

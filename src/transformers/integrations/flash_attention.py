@@ -121,7 +121,9 @@ def flash_attention_forward(
             query,
             key,
             value,
+            qv,
             pad_value,
+            not kwargs["cb_is_mla"],  # MLA layers update their latents before expanding them
             kwargs["cu_seq_lens_q"],
             kwargs["cu_seq_lens_k"],
             kwargs["max_length_q"],
