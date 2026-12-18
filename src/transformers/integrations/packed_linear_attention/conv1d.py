@@ -14,6 +14,7 @@
 """Packed-sequence version of the depthwise causal conv1d used in linear attention models."""
 
 from collections.abc import Callable
+from types import ModuleType
 
 import torch
 from torch import nn
@@ -21,6 +22,8 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
+from ...utils import is_torchdynamo_exporting, logging
+from ..hub_kernels import lazy_load_kernel
 from .utils import (
     P,
     R,
@@ -29,6 +32,42 @@ from .utils import (
     supports_packed_inference,
     write_states,
 )
+
+
+logger = logging.get_logger(__name__)
+
+# The causal conv1d functions of the `mamba-ssm` kernel, loaded once from the Hub by `_load_causal_conv1d_kernel`
+_CONV_KERNEL: ModuleType | None = None
+_CONV_KERNEL_LOAD_TRIED = False
+
+
+@torch._dynamo.allow_in_graph
+def _load_causal_conv1d_kernel() -> None:
+    """Loads the causal conv1d functions of the `mamba-ssm` kernel once into the `_CONV_KERNEL` module global. If they
+    do not load, `_CONV_KERNEL` stays None and the PyTorch code of this file is used instead. Like the other hub kernel
+    loaders, this is marked `@allow_in_graph` so that torch.compile does not trace the download, and returns None."""
+    global _CONV_KERNEL, _CONV_KERNEL_LOAD_TRIED
+    if _CONV_KERNEL_LOAD_TRIED:
+        return
+    _CONV_KERNEL_LOAD_TRIED = True
+    kernel = lazy_load_kernel("mamba-ssm")
+    conv_functions = getattr(kernel, "_causal_conv1d", None)
+    if conv_functions is None or not hasattr(conv_functions, "causal_conv1d_update"):
+        logger.warning_once(
+            "Failed to load the causal conv1d functions of the `mamba-ssm` kernel: the PyTorch implementation of the "
+            "packed conv1d will be used instead, which is slower."
+        )
+        return
+    _CONV_KERNEL = conv_functions
+
+
+def load_causal_conv1d_kernel(device: torch.device) -> ModuleType | None:
+    """Returns the causal conv1d functions of the `mamba-ssm` kernel, loaded at the first call, or None if they do not
+    support `device` or did not load."""
+    if device.type != "cuda" or is_torchdynamo_exporting():
+        return None
+    _load_causal_conv1d_kernel()
+    return _CONV_KERNEL
 
 
 def packed_causal_conv1d_forward(
@@ -46,6 +85,38 @@ def packed_causal_conv1d_forward(
     sequences. Without read and write indices, every sequence starts from a zeroed initial state and its next state is
     discarded.
     """
+    # In a compile region of continuous batching, the cache is a handle that only an op can use
+    if "cb_layer_index" in kwargs:
+        out = torch.ops.transformers.cb_packed_causal_conv1d(
+            cache.ref,
+            kwargs["cb_layer_index"],
+            hidden_states,
+            conv1d.weight,
+            conv1d.bias,
+            activation,
+            state_idx,
+            kwargs["cu_seq_lens_q"],
+            kwargs["max_length_q"],
+            kwargs["read_index"],
+            kwargs["write_index"],
+        )
+        return out.transpose(1, 2)
+    return packed_causal_conv1d(
+        hidden_states, conv1d.weight, conv1d.bias, cache, layer_idx, activation, state_idx, **kwargs
+    )
+
+
+def packed_causal_conv1d(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    cache: Cache | PagedAttentionCache | None,
+    layer_idx: int,
+    activation: str | None = None,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """Same as `packed_causal_conv1d_forward`, with the weight and bias of the conv instead of the conv module."""
     max_length_q = kwargs.get("max_length_q", 0)
     cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
     if cu_seq_lens_q is None:
@@ -56,8 +127,8 @@ def packed_causal_conv1d_forward(
     if max_length_q != 1:
         out = conv1d_and_update_varlen(
             hidden_states[0],
-            conv1d.weight.squeeze(1),
-            conv1d.bias,
+            weight.squeeze(1),
+            bias,
             conv_state,
             cu_seq_lens_q,
             read_index=kwargs.get("read_index"),
@@ -69,8 +140,8 @@ def packed_causal_conv1d_forward(
     else:
         out = conv1d_and_update_decode(
             hidden_states[0],
-            conv1d.weight.squeeze(1),
-            conv1d.bias,
+            weight.squeeze(1),
+            bias,
             conv_state,
             read_index=kwargs.get("read_index"),
             write_index=kwargs.get("write_index"),
@@ -79,7 +150,6 @@ def packed_causal_conv1d_forward(
     return out[None]
 
 
-# TODO: add `kernels` mapping
 def conv1d_and_update_varlen(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -134,7 +204,19 @@ def conv1d_and_update_varlen(
         new_states = packed_states[packed_cu_seq_lens[1:, None] - state_len + state_positions]
         write_states(conv_state, write_index.long(), new_states.transpose(1, 2))
 
-    # Convolve the whole packed stream in fp32. Row i of the output is the conv of the packed rows i to i + state_len.
+    # With the kernel, convolve the whole packed stream at once. Each row gets the index of its sequence, so that no
+    # conv window spans two sequences. Row r of the output is the conv of the packed rows r - state_len to r.
+    conv_kernel = load_causal_conv1d_kernel(device)
+    if conv_kernel is not None and activation in (None, "silu", "swish") and weight.dtype == dtype:
+        rows = torch.arange(packed_states.shape[0], device=device, dtype=packed_cu_seq_lens.dtype)
+        seq_idx = torch.searchsorted(packed_cu_seq_lens[1:], rows, right=True).to(torch.int32)
+        output = conv_kernel.causal_conv1d_fn(
+            packed_states.transpose(0, 1)[None], weight, bias, seq_idx=seq_idx[None], activation=activation
+        )
+        return output[0].transpose(0, 1)[token_idx].transpose(0, 1)
+
+    # Otherwise, convolve the whole packed stream in fp32. Row i of the output is the conv of the packed rows i to
+    # i + state_len.
     packed_states = packed_states.float()
     weight = weight.transpose(0, 1).float()  # [kernel_size, conv_dim]
     num_rows = packed_states.shape[0]
@@ -157,7 +239,6 @@ def conv1d_and_update_varlen(
     return output.transpose(0, 1).to(dtype)
 
 
-# TODO: add `kernels` mapping
 def conv1d_and_update_decode(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -193,6 +274,20 @@ def conv1d_and_update_decode(
     # Retrieve the initial states to use
     old_states_shape = (num_sequences, conv_dim, state_len)
     old_states = get_initial_states(hidden_states, conv_state, old_states_shape, read_index)
+
+    # With the kernel, the new token is shifted into the states in place, and the conv of the full window is returned.
+    # The states must have been gathered or created above, so that the kernel does not modify the cache directly.
+    conv_kernel = load_causal_conv1d_kernel(hidden_states.device)
+    kernel_compatible = (
+        activation in (None, "silu", "swish") and weight.dtype == old_states.dtype == hidden_states.dtype
+    )
+    if conv_kernel is not None and kernel_compatible and old_states is not conv_state:
+        out = conv_kernel.causal_conv1d_update(
+            hidden_states.transpose(0, 1).contiguous(), old_states, weight, bias, activation=activation
+        )
+        if conv_state is not None and write_index is not None:
+            write_states(conv_state, write_index.long(), old_states)
+        return out.transpose(0, 1)
 
     # Append the new token: [num_sequences, conv_dim, kernel_size]
     all_states = torch.cat([old_states, hidden_states.transpose(0, 1)[:, :, None].to(old_states.dtype)], dim=-1)

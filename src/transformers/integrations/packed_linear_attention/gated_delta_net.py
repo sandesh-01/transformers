@@ -88,6 +88,23 @@ def packed_gated_delta_rule_forward(
     with cache indices. The regular Cache is not supported because it does not plan for packed sequences. Without a
     cache, every sequence starts from a zeroed initial state and its next state is discarded.
     """
+    # In a compile region of continuous batching, the cache is a handle that only an op can use
+    if "cb_layer_index" in kwargs:
+        return torch.ops.transformers.cb_packed_gated_delta_rule(
+            cache.ref,
+            kwargs["cb_layer_index"],
+            query,
+            key,
+            value,
+            g,
+            beta,
+            state_idx,
+            kwargs["cu_seq_lens_q"],
+            kwargs.get("cu_seq_lens_q_cpu"),
+            kwargs["max_length_q"],
+            kwargs["read_index"],
+            kwargs["write_index"],
+        )
     _, num_tokens, num_v_heads, v_head_dim = value.shape
     k_head_dim = key.shape[-1]
 
