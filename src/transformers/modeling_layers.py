@@ -27,7 +27,7 @@ from safetensors import safe_open
 from .cache_utils import Cache
 from .conversion_mapping import get_model_conversion_mapping
 from .core_model_loading import WeightRenaming, convert_and_load_state_dict_in_model
-from .generation.continuous_batching.compile_regions import run_in_cb_region, use_cb_region
+from .generation.continuous_batching.compile_regions import _run_in_cb_region, _use_cb_region
 from .masking_utils import LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING, create_causal_mask
 from .modeling_outputs import (
     BaseModelOutputWithPast,
@@ -123,8 +123,8 @@ class GradientCheckpointingLayer(nn.Module):
 
                 return self._gradient_checkpointing_func(partial(forward, self, **kwargs), *args)
             # In a compiled continuous batching forward, the layer runs in the compile region of its kind of layer
-            if is_outermost and use_cb_region(self, args, kwargs):
-                return run_in_cb_region(self, args[0], kwargs)
+            if is_outermost and _use_cb_region(self, args, kwargs):
+                return _run_in_cb_region(self, args[0], kwargs)
             return forward(self, *args, **kwargs)
 
         cls.forward = forward_with_checkpointing

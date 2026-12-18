@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from ...generation.continuous_batching import PagedAttentionCache
+from ...generation.continuous_batching.compile_regions import _CacheHandle
 from ...utils import is_torchdynamo_exporting, logging
 from ..hub_kernels import lazy_load_kernel
 from .utils import P, R, get_initial_states, supports_packed_inference, write_states
@@ -78,7 +79,7 @@ def packed_gated_delta_rule_forward(
     value: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    cache: PagedAttentionCache | None,
+    cache: PagedAttentionCache | _CacheHandle | None,
     layer_idx: int,
     state_idx: int = 0,
     **kwargs,
@@ -89,7 +90,7 @@ def packed_gated_delta_rule_forward(
     cache, every sequence starts from a zeroed initial state and its next state is discarded.
     """
     # In a compile region of continuous batching, the cache is a handle that only an op can use
-    if "cb_layer_index" in kwargs:
+    if isinstance(cache, _CacheHandle):
         return torch.ops.transformers.cb_packed_gated_delta_rule(
             cache.ref,
             kwargs["cb_layer_index"],

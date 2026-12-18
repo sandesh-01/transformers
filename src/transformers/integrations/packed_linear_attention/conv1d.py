@@ -22,6 +22,7 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
+from ...generation.continuous_batching.compile_regions import _CacheHandle
 from ...utils import is_torchdynamo_exporting, logging
 from ..hub_kernels import lazy_load_kernel
 from .utils import (
@@ -73,7 +74,7 @@ def load_causal_conv1d_kernel(device: torch.device) -> ModuleType | None:
 def packed_causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,
-    cache: Cache | PagedAttentionCache | None,
+    cache: Cache | PagedAttentionCache | _CacheHandle | None,
     layer_idx: int,
     activation: str | None = None,
     state_idx: int = 0,
@@ -86,7 +87,7 @@ def packed_causal_conv1d_forward(
     discarded.
     """
     # In a compile region of continuous batching, the cache is a handle that only an op can use
-    if "cb_layer_index" in kwargs:
+    if isinstance(cache, _CacheHandle):
         out = torch.ops.transformers.cb_packed_causal_conv1d(
             cache.ref,
             kwargs["cb_layer_index"],

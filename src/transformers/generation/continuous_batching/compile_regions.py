@@ -15,11 +15,11 @@
 
 In a compiled CB forward with flash attention, each decoder layer runs in a compile region
 (`torch.compiler.nested_compile_region`) that it shares with the other layers of the same kind. Each kind of layer is
-traced and compiled once, instead of once per layer. Inside a region, the cache is replaced by a `CacheHandle`, and the
-cache is only read and written by the custom ops of this file. The ops get a reference to the cache that torch.compile
-sees as an opaque object. That way, torch.compile never sees the in-place writes to the cache, which it would otherwise
-turn into copies of the whole cache. For attention layers, a single op updates the cache and computes the attention,
-because with a block table, the flash kernel writes the cache itself.
+traced and compiled once, instead of once per layer. Inside a region, the cache is replaced by a `_CacheHandle`, and
+the cache is only read and written by the custom ops of this file. The ops get a reference to the cache that
+torch.compile sees as an opaque object. That way, torch.compile never sees the in-place writes to the cache, which it
+would otherwise turn into copies of the whole cache. For attention layers, a single op updates the cache and computes
+the attention, because with a block table, the flash kernel writes the cache itself.
 
 With other attention implementations, the layers run outside of any region, like without this file.
 """
@@ -32,30 +32,32 @@ from torch import nn
 from ...utils import is_torch_greater_or_equal
 from ...utils.generic import is_flash_attention_requested
 from .cache import PagedAttentionCache
+from .cache_allocators import MLACacheAllocator
 
 
 # Regions that take opaque objects as inputs need torch 2.13
-REGIONS_SUPPORTED = is_torch_greater_or_equal("2.13", accept_dev=True)
+_REGIONS_SUPPORTED = is_torch_greater_or_equal("2.13", accept_dev=True)
 
-if REGIONS_SUPPORTED:
+if _REGIONS_SUPPORTED:
     from torch._library.opaque_object import register_opaque_type
     from torch._opaque_base import OpaqueBase
-else:
-    OpaqueBase = object
+
+    class _CacheRef(OpaqueBase):
+        """Weak reference to a `PagedAttentionCache`, that the ops get as input. torch.compile sees it as an opaque
+        object, so it never sees the cache tensors. The reference is weak so that the cache is freed when its session
+        ends."""
+
+        def __init__(self, cache: PagedAttentionCache) -> None:
+            self._cache = weakref.ref(cache)
+
+        def get(self) -> PagedAttentionCache:
+            cache = self._cache()
+            if cache is None:
+                raise RuntimeError("The cache of this compile region was freed: its session has ended.")
+            return cache
 
 
-class _CacheRef(OpaqueBase):
-    """Weak reference to a `PagedAttentionCache`, that the ops get as input. torch.compile sees it as an opaque object,
-    so it never sees the cache tensors. The reference is weak so that the cache is freed when its session ends."""
-
-    def __init__(self, cache: PagedAttentionCache) -> None:
-        self._cache = weakref.ref(cache)
-
-    def get(self) -> PagedAttentionCache:
-        return self._cache()
-
-
-class CacheHandle(nn.Module):
+class _CacheHandle(nn.Module):
     """Replaces the cache inside a compile region. It is a module because a reused region only takes tensors, constants
     and modules as inputs."""
 
@@ -72,12 +74,12 @@ class CacheHandle(nn.Module):
         return key_states, value_states
 
 
-# ------------------------------------------------------------- ops ------------------------------------------------------------- #
+# ------------------------------------------------------- OPS -------------------------------------------------------- #
 
 # The ops write to the cache without declaring it, since torch.compile does not see the cache. They stay in the graph
 # because their outputs are used. Their outputs are contiguous, like the ones of their fake implementations.
 
-if REGIONS_SUPPORTED:
+if _REGIONS_SUPPORTED:
     register_opaque_type(_CacheRef, typ="reference")
 
     @torch.library.custom_op("transformers::cb_flash_attention", mutates_args=())
@@ -87,6 +89,7 @@ if REGIONS_SUPPORTED:
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        pad_value: bool,
         cu_seq_lens_q: torch.Tensor,
         cu_seq_lens_k: torch.Tensor,
         max_length_q: int,
@@ -100,12 +103,11 @@ if REGIONS_SUPPORTED:
         sliding_window: int | None,
         softcap: float | None,
         s_aux: torch.Tensor | None,
-        qv: torch.Tensor | None,
-        pad_value: bool,
     ) -> torch.Tensor:
         """Writes the new KV states of the layer to the cache and computes the attention, with tensors in the flash
         layout [1, num_tokens, num_heads, head_dim]. With a block table, the flash kernel writes the cache itself.
-        Otherwise, the cache is written and read with the indices, and the values are padded after the read if needed."""
+        Otherwise, the cache is written and read with the indices, and the values are padded after the read if
+        needed."""
         from ...integrations.flash_attention import _use_top_left_mask
         from ...modeling_flash_attention_utils import _flash_attention_forward
 
@@ -135,15 +137,21 @@ if REGIONS_SUPPORTED:
             max_length_q=max_length_q,
             max_length_k=max_length_k,
             attn_implementation=attn_implementation,
-            qv=qv,
             s_aux=s_aux,
             **cache_kwargs,
         )
         return out.contiguous()
 
     @_flash_attention.register_fake
-    def _(ref, layer_index, query, key, value, *args):
-        pad_value = args[-1]
+    def _(
+        ref: _CacheRef,
+        layer_index: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        pad_value: bool,
+        *args: object,
+    ) -> torch.Tensor:
         return query.new_empty(*query.shape[:-1], query.shape[-1] if pad_value else value.shape[-1])
 
     @torch.library.custom_op("transformers::cb_packed_causal_conv1d", mutates_args=())
@@ -160,7 +168,9 @@ if REGIONS_SUPPORTED:
         read_index: torch.Tensor,
         write_index: torch.Tensor,
     ) -> torch.Tensor:
-        """Returns the output transposed to [1, num_tokens, conv_dim], since that is its natural layout."""
+        """Computes the packed causal conv1d of the layer, which reads and writes its conv states in the cache. The
+        output is returned as [1, num_tokens, conv_dim], which is how the conv lays it out in memory, so making it
+        contiguous does not copy it."""
         from ...integrations.packed_linear_attention.conv1d import packed_causal_conv1d
 
         out = packed_causal_conv1d(
@@ -179,7 +189,7 @@ if REGIONS_SUPPORTED:
         return out.transpose(1, 2).contiguous()
 
     @_packed_causal_conv1d.register_fake
-    def _(ref, layer_index, hidden_states, *args):
+    def _(ref: _CacheRef, layer_index: torch.Tensor, hidden_states: torch.Tensor, *args: object) -> torch.Tensor:
         return hidden_states.new_empty(1, hidden_states.shape[2], hidden_states.shape[1])
 
     @torch.library.custom_op("transformers::cb_packed_gated_delta_rule", mutates_args=())
@@ -198,6 +208,8 @@ if REGIONS_SUPPORTED:
         read_index: torch.Tensor,
         write_index: torch.Tensor,
     ) -> torch.Tensor:
+        """Computes the packed gated delta rule of the layer, which reads and writes its recurrent states in the
+        cache."""
         from ...integrations.packed_linear_attention.gated_delta_net import packed_gated_delta_rule_forward
 
         out = packed_gated_delta_rule_forward(
@@ -218,18 +230,26 @@ if REGIONS_SUPPORTED:
         return out.contiguous()
 
     @_packed_gated_delta_rule.register_fake
-    def _(ref, layer_index, query, key, value, *args):
+    def _(
+        ref: _CacheRef,
+        layer_index: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *args: object,
+    ) -> torch.Tensor:
         return value.new_empty(value.shape)
 
 
-# ----------------------------------------------------------- regions ----------------------------------------------------------- #
+# ----------------------------------------------------- REGIONS ------------------------------------------------------ #
 
 _SCALARS = (bool, int, float, str, type(None))
 
 
 def _structure(layer: nn.Module) -> tuple:
-    """What makes two decoder layers trace to the same graph: their module types, scalar attributes and parameter
-    shapes. The layer index is left out, since the ops get it as an input."""
+    """Returns what decides whether two decoder layers trace to the same graph: their module types, their scalar
+    attributes, and the shapes and dtypes of their parameters. The layer index is left out, since the ops get it as an
+    input."""
     items = []
     for name, module in layer.named_modules():
         attributes = tuple(
@@ -249,17 +269,18 @@ def _structure(layer: nn.Module) -> tuple:
     return tuple(items)
 
 
-def prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> None:
-    """Prepares the decoder layers of `model` to run in compile regions with `cache`, if the model uses flash attention.
-    The cache gets a handle, and each layer gets its index as a CPU tensor buffer, which the ops read, and `_cb_region`:
-    the id of its kind, the index of its cache allocator and its layer type. Two layers are of the same kind if they
-    have the same structure and cache allocator. A layer whose submodules do not agree on a layer index runs outside of
-    any region."""
-    if not REGIONS_SUPPORTED or not is_flash_attention_requested(model.config):
+def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> None:
+    """Prepares the decoder layers of `model` to run in compile regions with `cache`, if the model uses flash
+    attention. The cache gets a handle, which replaces it inside the regions. Each layer gets two attributes: its layer
+    index as a CPU tensor, which the ops read, and `_cb_region`, a tuple with the id of its kind of layer, the index of
+    its cache allocator and its layer type. Two layers are of the same kind if they have the same structure and the
+    same cache allocator. MLA layers, and layers whose submodules do not agree on a layer index, are not prepared, so
+    they run outside of any region."""
+    if not _REGIONS_SUPPORTED or not is_flash_attention_requested(model.config):
         return
     from ...modeling_layers import GradientCheckpointingLayer  # circular import
 
-    cache.handle = CacheHandle(cache)
+    cache._handle = _CacheHandle(cache)
     for layer in model.modules():
         if not isinstance(layer, GradientCheckpointingLayer):
             continue
@@ -268,43 +289,46 @@ def prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> Non
             continue
         layer_idx = indices.pop()
         allocator = cache.layer_to_allocator.get(layer_idx)
-        if allocator is None:
+        # MLA layers expand their latents between the cache update and the attention, but in a region, the update only
+        # returns the new latents. TODO: expand the latents in the flash attention op
+        if allocator is None or isinstance(allocator, MLACacheAllocator):
             continue
         # On CPU, so that the ops can read it without a device sync. Registered again each time, in case it was moved.
         layer.register_buffer("_cb_layer_index", torch.tensor(layer_idx), persistent=False)
         kind = hash((_structure(layer), allocator.index))
-        layer._cb_region = (kind, allocator.index, allocator.layer_type)
+        setattr(layer, "_cb_region", (kind, allocator.index, allocator.layer_type))
 
 
 def _layer_body(layer: nn.Module, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
     return layer.forward(hidden_states, **kwargs)
 
 
-if REGIONS_SUPPORTED:
+if _REGIONS_SUPPORTED:
     _layer_region = torch.compiler.nested_compile_region(
         _layer_body, reuse_hash_fn=lambda layer, *args, **kwargs: layer._cb_region[0]
     )
 
 
-def use_cb_region(layer: nn.Module, args: tuple, kwargs: dict) -> bool:
-    """Whether a decoder layer call runs in its compile region: in a compiled CB forward with a cache that has a handle,
-    for a prepared layer that only gets the hidden states as positional argument. The region calls the layer again
-    with `cb_layer_index`, which then runs normally."""
+def _use_cb_region(layer: nn.Module, args: tuple, kwargs: dict) -> bool:
+    """Returns whether a decoder layer call should run in its compile region. This is the case when the CB forward is
+    being compiled, the cache has a handle, the layer was prepared, and the layer only gets the hidden states as
+    positional argument. Inside the region, the layer is called again with `cb_layer_index` in its kwargs, which stops
+    the recursion: that call runs normally."""
     return (
         torch.compiler.is_compiling()
         and hasattr(layer, "_cb_region")
         and len(args) == 1
         and "cb_layer_index" not in kwargs
-        and getattr(kwargs.get("cache"), "handle", None) is not None
+        and getattr(kwargs.get("cache"), "_handle", None) is not None
     )
 
 
-def run_in_cb_region(layer: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> torch.Tensor:
-    """Runs a decoder layer in its compile region. Before entering, this selects the batch data of the cache allocator
-    of the layer, and replaces the cache by its handle."""
+def _run_in_cb_region(layer: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> torch.Tensor:
+    """Runs a decoder layer in its compile region. Before entering, this picks the read and write indices, the block
+    table and the KV lengths of the layer's cache allocator, and replaces the cache by its handle."""
     _, allocator_index, layer_type = layer._cb_region
     kwargs = kwargs | {
-        "cache": kwargs["cache"].handle,
+        "cache": kwargs["cache"]._handle,
         "cb_layer_index": layer._cb_layer_index,
         "read_index": kwargs["read_index"][allocator_index],
         "write_index": kwargs["write_index"][allocator_index],

@@ -121,6 +121,7 @@ def flash_attention_forward(
             query,
             key,
             value,
+            pad_value,
             kwargs["cu_seq_lens_q"],
             kwargs["cu_seq_lens_k"],
             kwargs["max_length_q"],
@@ -134,8 +135,6 @@ def flash_attention_forward(
             sliding_window,
             softcap,
             s_aux.to(query.dtype) if s_aux is not None else None,
-            qv,
-            pad_value,
         )
     else:
         attn_output = _flash_attention_forward(
